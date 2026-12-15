@@ -31,6 +31,7 @@ import {
   getSubscriptionByTenant,
   createSubscription,
   updateSubscription,
+  getMasterDb,
 } from "../services/master-db";
 import { hashPassword, updatePassword, getUserByEmail } from "../services/users-db";
 import { getTenantDb, upsertTenantConfig } from "../services/database";
@@ -580,6 +581,47 @@ router.post("/migrate-orphaned-bookings", (_req, res) => {
   legacyDb.close();
 
   res.json({ ok: true, total: orphanedRequests.length, migrated, skipped, duplicates, details });
+});
+
+router.post("/diagnose-login", (req, res) => {
+  const { email } = req.body;
+  if (!email) {
+    res.status(400).json({ error: "Email obrigatório" });
+    return;
+  }
+  const user = getUserByEmail(email);
+  if (!user) {
+    res.json({ found: false, message: "Usuário não encontrado no banco de dados" });
+    return;
+  }
+  const activeTenants = getUserTenants(user.id);
+  const allTenantLinks = getMasterDb()
+    .prepare(`
+      SELECT ut.tenant_id, ut.role, ut.active AS link_active,
+             t.name AS tenant_name, t.slug AS tenant_slug, t.active AS tenant_active
+      FROM user_tenants ut
+      JOIN tenants t ON t.id = ut.tenant_id
+      WHERE ut.user_id = ?
+    `)
+    .all(user.id) as Array<{ tenant_id: string; role: string; link_active: number; tenant_name: string; tenant_slug: string; tenant_active: number }>;
+  res.json({
+    found: true,
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    active: user.active === 1,
+    hasPassword: Boolean(user.password_hash),
+    role: user.role,
+    platformRole: user.platform_role || "user",
+    activeTenantsCount: activeTenants.length,
+    allTenantLinks: allTenantLinks.map(t => ({
+      slug: t.tenant_slug,
+      name: t.tenant_name,
+      role: t.role,
+      linkActive: t.link_active === 1,
+      tenantActive: t.tenant_active === 1,
+    })),
+  });
 });
 
 // --- Platform metrics ---
