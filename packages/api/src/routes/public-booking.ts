@@ -10,6 +10,7 @@ import {
   listConflictingRequests,
   getBookingRequestByToken,
   markBookingRequest,
+  listRecurrenceGroup,
   type BookingSessionType,
   type BookingSettings,
 } from "../services/booking-db";
@@ -313,6 +314,15 @@ router.get("/manage/:token", (req, res) => {
     return;
   }
   const settings = getSettingsForUser(request.user_id);
+
+  let recurringDates: Array<{ start: string; end: string }> | undefined;
+  if (request.recurrence_group_id) {
+    recurringDates = listRecurrenceGroup(request.recurrence_group_id).map((r) => ({
+      start: r.requested_start,
+      end: r.requested_end,
+    }));
+  }
+
   res.json({
     id: request.id,
     status: request.status,
@@ -323,6 +333,9 @@ router.get("/manage/:token", (req, res) => {
     clientEmail: request.client_email,
     responded_reason: request.responded_reason,
     timezone: settings?.timezone ?? "America/Cuiaba",
+    recurrenceMode: request.recurrence_mode,
+    recurrenceCount: request.recurrence_count,
+    recurringDates,
   });
 });
 

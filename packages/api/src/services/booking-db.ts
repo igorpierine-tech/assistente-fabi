@@ -39,6 +39,8 @@ export type BookingRequestStatus =
   | "rejected"
   | "canceled";
 
+export type RecurrenceMode = "daily" | "weekly" | "monthly";
+
 export interface BookingRequest {
   id: string;
   user_id: string;
@@ -56,6 +58,9 @@ export interface BookingRequest {
   responded_at: string | null;
   responded_reason: string | null;
   created_at: string;
+  recurrence_mode: RecurrenceMode | null;
+  recurrence_count: number | null;
+  recurrence_group_id: string | null;
 }
 
 function parseSettings(row: BookingSettingsRow | undefined): BookingSettings | null {
@@ -375,16 +380,80 @@ export function getBookingRequestByToken(token: string): BookingRequest | null {
 export function markBookingRequest(
   id: string,
   status: BookingRequestStatus,
-  extras: { googleEventId?: string | null; reason?: string | null } = {}
+  extras: {
+    googleEventId?: string | null;
+    reason?: string | null;
+    recurrenceMode?: RecurrenceMode | null;
+    recurrenceCount?: number | null;
+    recurrenceGroupId?: string | null;
+  } = {}
 ): void {
   getDb()
     .prepare(
       `UPDATE booking_requests
        SET status = ?, google_event_id = COALESCE(?, google_event_id),
-           responded_reason = ?, responded_at = datetime('now')
+           responded_reason = ?, responded_at = datetime('now'),
+           recurrence_mode = COALESCE(?, recurrence_mode),
+           recurrence_count = COALESCE(?, recurrence_count),
+           recurrence_group_id = COALESCE(?, recurrence_group_id)
        WHERE id = ?`
     )
-    .run(status, extras.googleEventId ?? null, extras.reason ?? null, id);
+    .run(
+      status,
+      extras.googleEventId ?? null,
+      extras.reason ?? null,
+      extras.recurrenceMode ?? null,
+      extras.recurrenceCount ?? null,
+      extras.recurrenceGroupId ?? null,
+      id
+    );
+}
+
+export function createRecurringBookingRequest(
+  base: BookingRequest,
+  startISO: string,
+  endISO: string,
+  groupId: string,
+  mode: RecurrenceMode,
+  count: number
+): BookingRequest {
+  const id = uuidv4();
+  const manageToken = randomBytes(24).toString("base64url");
+  getDb()
+    .prepare(
+      `INSERT INTO booking_requests
+       (id, user_id, session_type_id, session_type_name, client_name, client_email,
+        client_phone, client_notes, requested_start, requested_end, status,
+        manage_token, recurrence_mode, recurrence_count, recurrence_group_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      base.user_id,
+      base.session_type_id,
+      base.session_type_name,
+      base.client_name,
+      base.client_email,
+      base.client_phone ?? null,
+      base.client_notes ?? null,
+      startISO,
+      endISO,
+      manageToken,
+      mode,
+      count,
+      groupId
+    );
+  return getBookingRequestById(id)!;
+}
+
+export function listRecurrenceGroup(groupId: string): BookingRequest[] {
+  return getDb()
+    .prepare(
+      `SELECT * FROM booking_requests
+       WHERE recurrence_group_id = ?
+       ORDER BY requested_start ASC`
+    )
+    .all(groupId) as BookingRequest[];
 }
 
 export function countPendingRequests(userId: string | null): number {

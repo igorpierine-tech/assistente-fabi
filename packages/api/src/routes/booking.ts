@@ -4,6 +4,7 @@ import { GoogleCalendarService } from "../services/google-calendar";
 import { getGoogleTokens, updateGoogleTokens } from "../services/google-tokens-db";
 import { SyncedCalendarService } from "../services/synced-calendar";
 import { requireGoogleCalendar, requireUser, sharedOwnerId, personalOwnerId, readOwnerId } from "../middleware/auth";
+import { v4 as uuidv4 } from "uuid";
 import {
   ensureSettings,
   updateSettings,
@@ -12,7 +13,10 @@ import {
   getBookingRequestById,
   markBookingRequest,
   countPendingRequests,
+  createRecurringBookingRequest,
+  listRecurrenceGroup,
   type BookingRequestStatus,
+  type RecurrenceMode,
 } from "../services/booking-db";
 
 const router: ExpressRouter = Router();
@@ -127,6 +131,16 @@ router.post("/requests/:id/confirm", requireGoogleCalendar, async (req, res) => 
     return;
   }
 
+  const recurring = req.body?.recurring === true;
+  const recurrenceMode: RecurrenceMode | null =
+    recurring && ["daily", "weekly", "monthly"].includes(req.body?.recurrenceMode)
+      ? req.body.recurrenceMode
+      : null;
+  const recurrenceCount: number =
+    recurring && typeof req.body?.recurrenceCount === "number" && req.body.recurrenceCount >= 2
+      ? Math.min(req.body.recurrenceCount, 52)
+      : 1;
+
   try {
     const gcalUserId = req.session.appUser!.id;
     const gcalTokens = getGoogleTokens(gcalUserId);
@@ -137,8 +151,6 @@ router.post("/requests/:id/confirm", requireGoogleCalendar, async (req, res) => 
     const gcal = new GoogleCalendarService(gcalTokens, (refreshed) => {
       updateGoogleTokens(gcalUserId, refreshed);
     });
-    // Appointment stored on the confirmer's personal calendar,
-    // but client lookup uses the shared workspace.
     const calendar = new SyncedCalendarService(
       gcal,
       personalOwnerId(req),
@@ -154,20 +166,68 @@ router.post("/requests/:id/confirm", requireGoogleCalendar, async (req, res) => 
       .filter(Boolean)
       .join("\n");
 
-    const created = (await calendar.createEvent({
-      title,
-      startTime: request.requested_start,
-      endTime: request.requested_end,
-      description,
-      appointmentType: "outro",
-      clientName: request.client_name,
-      clientEmail: request.client_email,
-    })) as { id?: string };
+    const baseStart = DateTime.fromISO(request.requested_start);
+    const baseEnd = DateTime.fromISO(request.requested_end);
+    const groupId = recurring && recurrenceMode ? uuidv4() : null;
 
-    markBookingRequest(request.id, "confirmed", {
-      googleEventId: created.id ?? null,
+    const allDates: Array<{ start: string; end: string; googleEventId: string | null }> = [];
+
+    for (let i = 0; i < recurrenceCount; i++) {
+      let eventStart: DateTime;
+      let eventEnd: DateTime;
+      if (i === 0) {
+        eventStart = baseStart;
+        eventEnd = baseEnd;
+      } else {
+        const unit = recurrenceMode === "daily" ? "days" : recurrenceMode === "weekly" ? "weeks" : "months";
+        eventStart = baseStart.plus({ [unit]: i });
+        eventEnd = baseEnd.plus({ [unit]: i });
+      }
+
+      const startISO = eventStart.toISO()!;
+      const endISO = eventEnd.toISO()!;
+
+      const recurrenceLabel = recurrenceCount > 1 ? ` (${i + 1}/${recurrenceCount})` : "";
+      const created = (await calendar.createEvent({
+        title: title + recurrenceLabel,
+        startTime: startISO,
+        endTime: endISO,
+        description,
+        appointmentType: "outro",
+        clientName: request.client_name,
+        clientEmail: request.client_email,
+      })) as { id?: string };
+
+      const eventId = created.id ?? null;
+
+      if (i === 0) {
+        markBookingRequest(request.id, "confirmed", {
+          googleEventId: eventId,
+          recurrenceMode: recurrenceMode,
+          recurrenceCount: recurrenceCount > 1 ? recurrenceCount : null,
+          recurrenceGroupId: groupId,
+        });
+      } else {
+        const child = createRecurringBookingRequest(
+          request,
+          startISO,
+          endISO,
+          groupId!,
+          recurrenceMode!,
+          recurrenceCount
+        );
+        markBookingRequest(child.id, "confirmed", { googleEventId: eventId });
+      }
+
+      allDates.push({ start: startISO, end: endISO, googleEventId: eventId });
+    }
+
+    res.json({
+      ok: true,
+      recurring: recurrenceCount > 1,
+      recurrenceMode,
+      dates: allDates,
     });
-    res.json({ ok: true, googleEventId: created.id });
   } catch (error) {
     console.error("Falha ao confirmar booking:", error);
     res.status(500).json({ error: "Não foi possível criar o evento no Google Calendar" });

@@ -381,6 +381,22 @@ function initTables(db: Database.Database) {
   // booking_session_types — session types now come from catalog_items.
   migrateBookingRequestsFK(db);
 
+  // Add recurrence columns to booking_requests
+  (() => {
+    const cols = db.prepare("PRAGMA table_info(booking_requests)").all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    const newCols: [string, string][] = [
+      ["recurrence_mode", "TEXT"],           // 'daily' | 'weekly' | 'monthly' | null
+      ["recurrence_count", "INTEGER"],       // how many total occurrences
+      ["recurrence_group_id", "TEXT"],        // shared id linking recurring siblings
+    ];
+    for (const [col, type] of newCols) {
+      if (!names.has(col)) {
+        db.exec(`ALTER TABLE booking_requests ADD COLUMN ${col} ${type}`);
+      }
+    }
+  })();
+
   // Consolidate all existing data into the shared workspace, if configured.
   migrateToWorkspace(db);
 
